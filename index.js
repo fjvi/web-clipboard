@@ -1,91 +1,106 @@
+//clipboard在线剪贴板
 addEventListener('fetch', event => {
-  event.respondWith(handleRequest(event.request))
-})
-
+  event.respondWith(handleRequest(event.request));
+});
 async function handleRequest(request) {
   const url = new URL(request.url);
   const path = url.pathname;
-
   if (path === '/') {
-    // 主页，提供 HTML 界面
     return new Response(htmlTemplate, {
       headers: { 'Content-Type': 'text/html;charset=UTF-8' },
     });
-  } else if (path === '/save' && request.method === 'POST') {
-    // 保存剪贴板内容
+  }
+  if (path === '/save' && request.method === 'POST') {
     const content = await request.text();
     if (content) {
-      await JTB.put("clipboard", content); // 使用 "clipboard" 作为固定的键名
+      await JTB.put("clipboard", content);
       return new Response('好的');
     } else {
       return new Response('内容为空', { status: 400 });
     }
-  } else if (path === '/read' && request.method === 'GET') {
-    // 读取剪贴板内容
-    const content = await JTB.get("clipboard"); // 使用 "clipboard" 作为固定的键名
-    if (content) {
-      return new Response(content);
-    } else {
-      return new Response('剪贴板为空', { status: 404 });
-    }
-  } else if (path === '/manifest.json') {
-    return new Response(manifestContent, {
-      headers: { 'Content-Type': 'application/json' },
-    });
-  } else if (path === '/share' && request.method === 'POST') {
-    // 分享剪贴板内容
+  }
+  if (path === '/read' && request.method === 'GET') {
+    const content = await JTB.get("clipboard");
+    return content
+      ? new Response(content)
+      : new Response('剪贴板为空', { status: 404 });
+  }
+  if (path === '/share' && request.method === 'POST') {
     const content = await JTB.get("clipboard");
     if (!content) {
       return new Response('剪贴板为空', { status: 400 });
     }
-
     const { maxViews, validMinutes } = await request.json();
     const shareId = generateUUID();
-    const expireAt = validMinutes ? Date.now() + validMinutes * 60 * 1000 : null;
-
-    await JTB.put(shareId, JSON.stringify({ content, maxViews, expireAt, views: 0 }), { expirationTtl: validMinutes ? validMinutes * 60 : undefined });
-
-    const shareUrl = `${url.origin}/s/${shareId}`;
-    return new Response(JSON.stringify({ shareUrl }));
-  } else if (path.startsWith('/s/') && request.method === 'GET') {
-    // 查看分享的剪贴板内容
-    const shareId = path.substring(3);
-    const data = await JTB.get(shareId);
-
-    if (!data) {
-      return new Response('分享链接无效或已过期', { status: 404 });
-    }
-
-    const { content, maxViews, expireAt, views } = JSON.parse(data);
-
-    if (expireAt && Date.now() > expireAt) {
-      await JTB.delete(shareId); // 过期则删除
-      return new Response('分享链接已过期', { status: 403 });
-    }
-
-    if (maxViews && views >= maxViews) {
-      await JTB.delete(shareId); // 达到最大查看次数则删除
-      return new Response('分享链接已达到最大查看次数', { status: 403 });
-    }
-
-    // 更新查看次数
-    await JTB.put(shareId, JSON.stringify({ content, maxViews, expireAt, views: views + 1 }));
-
-    return new Response(content);
+    const expireAt = validMinutes ? Date.now() + validMinutes * 60000 : null;
+    const data = {
+      content,
+      maxViews,
+      expireAt,
+      views: 0,
+      createdAt: Date.now()
+    };
+    await JTB.put(shareId, JSON.stringify(data), {
+      expirationTtl: validMinutes ? validMinutes * 60 : undefined
+    });
+    // 添加至索引
+    let indexRaw = await JTB.get("share_index");
+    let index = indexRaw ? JSON.parse(indexRaw) : [];
+    index.push({ id: shareId });
+    await JTB.put("share_index", JSON.stringify(index));
+    return new Response(JSON.stringify({
+      shareUrl: `${url.origin}/s/${shareId}`
+    }), { headers: { 'Content-Type': 'application/json' } });
   }
-
-  // 其他路径返回 404
+  if (path.startsWith('/s/') && request.method === 'GET') {
+    const shareId = path.slice(3);
+    const raw = await JTB.get(shareId);
+    if (!raw) return new Response('无效或过期', { status: 404 });
+    const data = JSON.parse(raw);
+    if ((data.expireAt && Date.now() > data.expireAt) || (data.maxViews && data.views >= data.maxViews)) {
+      await JTB.delete(shareId);
+      return new Response('链接已失效', { status: 403 });
+    }
+    data.views++;
+    await JTB.put(shareId, JSON.stringify(data));
+    return new Response(data.content);
+  }
+if (path === '/shares' && request.method === 'GET') {
+  const now = Date.now();
+  const indexRaw = await JTB.get("share_index");
+  const index = indexRaw ? JSON.parse(indexRaw) : [];
+  const result = [];
+  for (const { id } of index) {
+    const raw = await JTB.get(id);
+    if (!raw) continue;
+    const data = JSON.parse(raw);
+    if ((data.expireAt && now > data.expireAt) || (data.maxViews && data.views >= data.maxViews)) continue;
+    result.push({
+      url: `${url.origin}/s/${id}`,
+      text: (data.content || '').slice(0, 28), // ✅ 添加 text 字段用于前端显示
+      views: data.views,
+      maxViews: data.maxViews ?? '不限',
+      createdAt: data.createdAt
+    });
+  }
+  return new Response(JSON.stringify(result), {
+    headers: { 'Content-Type': 'application/json' }
+  });
+}
+  if (path === '/manifest.json') {
+    return new Response(manifestContent, {
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
   return new Response('未找到', { status: 404 });
 }
-
-// 生成 UUID
 function generateUUID() {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
-    var r = Math.random() * 16 | 0, v = c == 'x' ? r : (r & 0x3 | 0x8);
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0;
+    const v = c === 'x' ? r : (r & 0x3 | 0x8);
     return v.toString(16);
   });
 }
-
 const manifestContent = `{
   "name": "在线剪贴板",
   "short_name": "剪贴板",
@@ -106,7 +121,6 @@ const manifestContent = `{
     }
   ]
 }`;
-
 const htmlTemplate = `
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -115,7 +129,6 @@ const htmlTemplate = `
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="icon" href="https://img.xwyue.com/i/2025/01/06/677b63d2572db.png">
-
   <!-- iOS 添加到主屏幕的相关设置 -->
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -123,7 +136,6 @@ const htmlTemplate = `
   <link rel="apple-touch-icon" href="https://img.xwyue.com/i/2025/01/06/677b63d2572db.png">
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.2.0/css/all.min.css">
-
   <style>
     body {
       font-family: 'Helvetica Neue', 'Arial', 'PingFang SC', 'Microsoft YaHei', sans-serif;
@@ -151,6 +163,9 @@ const htmlTemplate = `
     }
     .dark-mode h1 {
       color: #74a7d2;
+    }
+	h3 {
+    margin: 0px;
     }
     .container {
       background-color: rgba(255, 255, 255, 0.85);
@@ -225,7 +240,94 @@ const htmlTemplate = `
       display: flex;
       justify-content: center;
     }
-
+	    /* 分享列表 */
+/* 分享弹窗容器整体布局为上下结构 */
+.modal-content.share-list-modal {
+  display: flex;
+  flex-direction: column;
+  height: 480px;
+  overflow: hidden;
+  position: relative;
+}
+.modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  border-bottom: 1px solid #eee;
+}
+.modal-header h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: bold;
+}
+.close-list {
+    color: #aaa;
+    float: right;
+    font-size: 28px;
+    font-weight: bold;
+}
+/* 滚动区域自动撑满剩余空间 */
+#shareLinksContainer {
+  flex: 1;
+  overflow-y: auto;
+  margin-top: 10px;
+  padding-right: 4px;
+  box-sizing: border-box;
+}
+/* 分页栏固定在底部 */
+#paginationControls {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  border-top: 1px solid #ddd;
+  font-size: 14px;
+  background-color: inherit;
+}
+#paginationControls button {
+  padding: 6px 12px;
+  font-size: 14px;
+  border-radius: 6px;
+  background: #2980b9;
+  color: white;
+  border: none;
+  cursor: pointer;
+}
+#paginationControls button:hover {
+  background: #3498db;
+}
+#paginationControls button:disabled {
+  background: #aaa;
+  cursor: not-allowed;
+}
+#pageIndicator {
+  font-weight: bold;
+  min-width: 60px;
+  text-align: center;
+  font-size: 14px;
+}
+/* 暗黑模式支持 */
+.dark-mode #paginationControls {
+  color: #eee;
+  border-top: 1px solid #666;
+}
+.dark-mode #paginationControls button {
+  background: #555;
+  color: #fff;
+}
+.dark-mode #paginationControls button:hover {
+  background: #666;
+}
+	a {
+	color: #0053bd;
+    font-size: 1em;
+	text-decoration: none;
+    }
+	.meta {
+	color:#aaa;
+    font-size: 0.8em;
+	margin-top: 4px;
+    }
     /* 媒体查询：针对小屏幕设备 (例如手机) */
     @media (max-width: 768px) {
       .container {
@@ -248,7 +350,6 @@ const htmlTemplate = `
         flex-wrap: wrap;
       }
     }
-
     /* 自定义滚动条 */
     ::-webkit-scrollbar {
       width: 10px;
@@ -273,7 +374,6 @@ const htmlTemplate = `
     .dark-mode ::-webkit-scrollbar-thumb:hover {
       background: #999;
     }
-
     /* 加载动画 */
     .loading {
       position: relative;
@@ -302,7 +402,6 @@ const htmlTemplate = `
     .dark-mode .loading::after {
       border-color: #eee transparent #eee transparent;
     }
-
     /* 标题动画 */
     @keyframes fadeIn {
       0% {
@@ -328,11 +427,12 @@ const htmlTemplate = `
     }
     .modal-content {
       background-color: #fefefe;
-      margin: 15% auto;
+      margin: 10% auto;
       padding: 20px;
       border: 1px solid #888;
-      width: 80%;
+      width: 100%;
       max-width: 400px;
+	  max-height: 600px;
       border-radius: 10px;
       box-shadow: 0 4px 10px rgba(0, 0, 0, 0.2);
     }
@@ -375,7 +475,6 @@ const htmlTemplate = `
         border: 1px solid #666;
     }
     .modal-content button {
-      width: 100%;
       background: linear-gradient(135deg, #3498db 0%, #2980b9 100%);
       color: white;
       border: none;
@@ -393,119 +492,146 @@ const htmlTemplate = `
 <body>
   <div class="container">
     <h1>在线剪贴板</h1>
-    <textarea id="clipboard" placeholder="在此处粘贴内容..."></textarea>
+    <textarea id="clipboard" placeholder="在此粘贴内容..."></textarea>
     <div class="button-group">
-      <button id="saveBtn"><i class="fas fa-cloud-upload-alt"></i>保存</button>
-      <button id="readBtn"><i class="fas fa-cloud-download-alt"></i>读取</button>
-      <button id="copyBtn"><i class="fas fa-copy"></i>复制</button>
-      <button id="shareBtn"><i class="fas fa-share-alt"></i>分享</button>
+      <button id="saveBtn"><i class="fas fa-cloud-upload-alt"></i> 保存</button>
+      <button id="readBtn"><i class="fas fa-cloud-download-alt"></i> 读取</button>
+      <button id="copyBtn"><i class="fas fa-copy"></i> 复制</button>
+      <button id="shareBtn"><i class="fas fa-share-alt"></i> 分享</button>
+      <button id="listShareBtn"><i class="fas fa-list"></i> 列表</button>
     </div>
   </div>
   <div id="shareModal" class="modal">
     <div class="modal-content">
       <span class="close">&times;</span>
-      <h2>分享设置</h2>
-      <label for="maxViews">最大查看次数 (留空表示无限制):</label>
-      <input type="number" id="maxViews" placeholder="例如: 5">
-      <label for="validMinutes">有效时间 (分钟，留空表示永久有效):</label>
-      <input type="number" id="validMinutes" placeholder="例如: 60">
+      <h3>设置分享限制</h3>
+      <label for="maxViews">最大查看次数：</label>
+      <input type="number" id="maxViews" placeholder="如 5" />
+      <label for="validMinutes">有效时间（分钟）：</label>
+      <input type="number" id="validMinutes" placeholder="如 60" />
       <button id="generateShareLink">生成分享链接</button>
-      <div id="shareLink"></div>
+      <div id="shareLink" style="margin-top:10px;"></div>
     </div>
   </div>
-  <script>
-    const clipboardTextarea = document.getElementById('clipboard');
-    const saveBtn = document.getElementById('saveBtn');
-    const readBtn = document.getElementById('readBtn');
-    const copyBtn = document.getElementById('copyBtn');
-    const shareBtn = document.getElementById('shareBtn');
-    const shareModal = document.getElementById('shareModal');
-    const closeModalBtn = document.querySelector('.close');
-    const generateShareLinkBtn = document.getElementById('generateShareLink');
-    const shareLinkDiv = document.getElementById('shareLink');
-
-    // 自动检测暗黑模式
-    function checkDarkMode() {
-      if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-        document.body.classList.add('dark-mode');
-      } else {
-        document.body.classList.remove('dark-mode');
-      }
+<div id="shareListModal" class="modal">
+  <div class="modal-content share-list-modal">
+    <div class="modal-header">
+      <h3>分享链接</h3>
+      <span class="close-list">&times;</span>
+    </div>
+    <!-- 滚动区域 -->
+    <div id="shareLinksContainer">加载中...</div>
+    <!-- 固定底部分页 -->
+    <div id="paginationControls" style="display: none;">
+      <button id="prevPage">上一页</button>
+      <span id="pageIndicator">1 / 1</span>
+      <button id="nextPage">下一页</button>
+    </div>
+  </div>
+</div>
+    </div>
+  </div>
+<script>
+  const $ = id => document.getElementById(id);
+  const clipboardTextarea = $('clipboard');
+  const shareModal = $('shareModal');
+  const shareListModal = $('shareListModal');
+  $('saveBtn').addEventListener('click', async () => {
+    const content = clipboardTextarea.value;
+    if (!content) return alert('剪贴板为空！');
+    const res = await fetch('/save', { method: 'POST', body: content });
+    alert(await res.text());
+  });
+  $('readBtn').addEventListener('click', async () => {
+    const res = await fetch('/read');
+    clipboardTextarea.value = await res.text();
+  });
+  $('copyBtn').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(clipboardTextarea.value);
+      alert('已复制到剪贴板！');
+    } catch {
+      alert('复制失败，请手动复制。');
     }
-    checkDarkMode();
-    window.matchMedia('(prefers-color-scheme: dark)').addListener(checkDarkMode);
-
-    saveBtn.addEventListener('click', async () => {
-      const content = clipboardTextarea.value;
-      if (content) {
-        saveBtn.classList.add('loading'); // 添加 loading 类
-        const response = await fetch('/save', { method: 'POST', body: content });
-        saveBtn.classList.remove('loading'); // 移除 loading 类
-        if (response.ok) {
-          alert('已保存到云端！');
-        } else {
-          alert('保存失败！');
+  });
+  $('shareBtn').addEventListener('click', () => shareModal.style.display = 'flex');
+  $('listShareBtn').addEventListener('click', async () => {
+    shareListModal.style.display = 'flex';
+    const container = $('shareLinksContainer');
+    const pagination = $('paginationControls');
+    const prevBtn = $('prevPage');
+    const nextBtn = $('nextPage');
+    const indicator = $('pageIndicator');
+    container.innerHTML = '加载中...';
+    pagination.style.display = 'none';
+    try {
+      const res = await fetch('/shares');
+      const links = await res.json();
+	  links.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      if (!links.length) {
+        container.innerHTML = '暂无分享链接';
+        return;
+      }
+      let currentPage = 1;
+      const pageSize = 10;
+      const totalPages = Math.ceil(links.length / pageSize);
+      const renderPage = () => {
+        const start = (currentPage - 1) * pageSize;
+        const pageItems = links.slice(start, start + pageSize);
+        container.innerHTML = pageItems.map(l => \`
+          <div>
+            <a href="\${l.url}" target="_blank">\${(l.text || '').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</a>
+            <div class="meta">查看：\${l.views}/\${l.maxViews}｜创建：\${new Date(l.createdAt).toLocaleString()}</div>
+          </div>
+        \`).join('<hr>');
+        indicator.textContent = \`\${currentPage} / \${totalPages}\`;
+        pagination.style.display = totalPages > 1 ? 'flex' : 'none';
+        prevBtn.disabled = currentPage === 1;
+        nextBtn.disabled = currentPage === totalPages;
+      };
+      prevBtn.onclick = () => {
+        if (currentPage > 1) {
+          currentPage--;
+          renderPage();
         }
-      } else {
-        alert('剪贴板为空！');
-      }
-    });
-
-    readBtn.addEventListener('click', async () => {
-      readBtn.classList.add('loading'); // 添加 loading 类
-      const response = await fetch('/read');
-      readBtn.classList.remove('loading'); // 移除 loading 类
-      if (response.ok) {
-        const content = await response.text();
-        clipboardTextarea.value = content;
-      } else {
-        alert('读取失败或剪贴板为空！');
-      }
-    });
-
-    copyBtn.addEventListener('click', () => {
-      clipboardTextarea.select();
-      document.execCommand('copy');
-      alert('已复制到本地剪贴板！');
-    });
-
-    shareBtn.addEventListener('click', () => {
-      shareModal.style.display = 'block';
-    });
-
-    closeModalBtn.addEventListener('click', () => {
-      shareModal.style.display = 'none';
-    });
-
-    generateShareLinkBtn.addEventListener('click', async () => {
-      const maxViews = document.getElementById('maxViews').value;
-      const validMinutes = document.getElementById('validMinutes').value;
-
-      const response = await fetch('/share', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          maxViews: maxViews ? parseInt(maxViews) : null,
-          validMinutes: validMinutes ? parseInt(validMinutes) : null
-        })
-      });
-
-      if (response.ok) {
-        const { shareUrl } = await response.json();
-        shareLinkDiv.innerHTML = \`分享链接: <a href="\${shareUrl}" target="_blank">\${shareUrl}</a>\`;
-      } else {
-        alert('生成分享链接失败！');
-      }
-    });
-
-    window.onclick = function(event) {
-      if (event.target == shareModal) {
-        shareModal.style.display = "none";
-      }
+      };
+      nextBtn.onclick = () => {
+        if (currentPage < totalPages) {
+          currentPage++;
+          renderPage();
+        }
+      };
+      renderPage();
+    } catch (e) {
+      container.innerHTML = '加载失败';
     }
-  </script>
+  });
+  document.querySelector('.close').addEventListener('click', () => shareModal.style.display = 'none');
+  document.querySelector('.close-list').addEventListener('click', () => shareListModal.style.display = 'none');
+  $('generateShareLink').addEventListener('click', async () => {
+    const body = {
+      maxViews: parseInt($('maxViews').value) || null,
+      validMinutes: parseInt($('validMinutes').value) || null
+    };
+    const res = await fetch('/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const { shareUrl } = await res.json();
+    $('shareLink').innerHTML = \`<a href="\${shareUrl}" target="_blank">\${shareUrl}</a>\`;
+  });
+  const checkDark = () => {
+    document.body.classList.toggle('dark-mode',
+      window.matchMedia('(prefers-color-scheme: dark)').matches);
+  };
+  checkDark();
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', checkDark);
+  window.addEventListener('click', e => {
+    if (e.target === shareModal) shareModal.style.display = 'none';
+    if (e.target === shareListModal) shareListModal.style.display = 'none';
+  });
+<\/script>
 </body>
 </html>
 `;
